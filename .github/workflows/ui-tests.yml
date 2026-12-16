@@ -1,0 +1,83 @@
+name: UI tests and Allure
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Последовательные запуски одной ветки не перезаписывают историю друг друга.
+concurrency:
+  group: ui-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ui-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_URL: https://automationintesting.online
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Restore report history
+        uses: actions/cache/restore@v5
+        with:
+          path: .ci-history
+          key: allure-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            allure-v1-${{ github.ref }}-
+      - name: Check metrics calculations
+        run: node --test scripts/stability.test.mjs
+      - name: Run six UI tests
+        id: tests
+        timeout-minutes: 12
+        run: mvn --batch-mode --no-transfer-progress clean test -Dselenide.headless=true -DbaseUrl="$BASE_URL"
+      - name: Collect stability metrics and prepare Allure history
+        id: metrics
+        if: ${{ always() && steps.tests.outcome != 'skipped' && steps.tests.outcome != '' }}
+        run: node scripts/report.mjs collect
+      - name: Generate Allure dashboard
+        id: report
+        if: ${{ always() && hashFiles('target/allure-results/*-result.json') != '' }}
+        env:
+          BUILD_NAME: UI tests ${{ github.run_number }}, attempt ${{ github.run_attempt }}
+          BUILD_ORDER: ${{ github.run_number }}
+          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          mvn --batch-mode --no-transfer-progress allure:report
+          "-Dreport.executor.name=GitHub Actions" -Dreport.executor.type=github
+          "-Dreport.build.name=$BUILD_NAME" "-Dreport.build.order=$BUILD_ORDER"
+          "-Dreport.build.url=$BUILD_URL"
+      - name: Preserve generated history
+        id: history
+        if: ${{ always() && steps.report.outcome == 'success' && steps.metrics.outcome == 'success' }}
+        run: node scripts/report.mjs save-history
+      - name: Save history for next branch run
+        if: ${{ always() && steps.history.outcome == 'success' && github.event_name != 'pull_request' }}
+        uses: actions/cache/save@v5
+        with:
+          path: .ci-history
+          key: allure-v1-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload report, metrics and failure diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-report-${{ github.run_number }}-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            target/allure-report/
+            target/allure-results/
+            target/stability/
+            target/surefire-reports/
+            target/selenide-reports/
